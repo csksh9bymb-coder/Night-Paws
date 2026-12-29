@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Night Paws</title>
+<style>
+body{margin:0;min-height:100vh;display:grid;place-content:center;gap:14px;padding:24px;background:#141a2e;color:#e8ecf7;font:18px/1.5 system-ui,sans-serif;text-align:center}
+h1{margin:0;font-size:3rem;color:#ffd36b}
+p{margin:0;max-width:30em}
+button{font:inherit;padding:14px;border:0;border-radius:10px;background:#ffd36b;color:#141a2e;cursor:pointer}
+#horror{background:#8e1f2f;color:#fff}
+canvas{position:fixed;left:-9999px}
+</style>
+</head>
+<body>
+<h1>Night Paws</h1>
+<p>Push off the ground, rocks and trees with your hands to move. Collect all 5 lights. Right stick turns.</p>
+<button id="chill">Play chill mode</button>
+<button id="horror">Play horror mode</button>
+<p id="msg">In horror mode, something moves when you look away. It can be loud.</p>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const V=THREE.Vector3, UP=new V(0,1,0);
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.xr.enabled=true;
+renderer.setSize(innerWidth,innerHeight);
+document.body.appendChild(renderer.domElement);
+const scene=new THREE.Scene();
+const camera=new THREE.PerspectiveCamera(75,innerWidth/innerHeight,.05,100);
+const rig=new THREE.Group(); rig.add(camera); scene.add(rig);
+const sun=new THREE.HemisphereLight(0xbfd8ff,0x304020,1); scene.add(sun);
+const mat=c=>new THREE.MeshLambertMaterial({color:c});
+
+const ground=new THREE.Mesh(new THREE.PlaneGeometry(60,60),mat(0x35543a));
+ground.rotation.x=-Math.PI/2; scene.add(ground);
+const boxes=[];
+function box(x,y,z,w,h,d,c){
+  const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat(c));
+  m.position.set(x,y,z); scene.add(m);
+  boxes.push(new THREE.Box3().setFromObject(m));
+}
+// walls
+box(0,3,-20,40,6,1,0x3a3f4d); box(0,3,20,40,6,1,0x3a3f4d);
+box(-20,3,0,1,6,40,0x3a3f4d); box(20,3,0,1,6,40,0x3a3f4d);
+// trees and rocks, placed the same way every run
+let seed=7; const rnd=()=>(seed=seed*16807%2147483647)/2147483647;
+for(let i=0;i<45;i++){
+  const x=rnd()*34-17, z=rnd()*34-17;
+  if(Math.hypot(x,z)<3) continue;
+  if(i%3) box(x,2.5,z,.6,5,.6,0x5a3d28);
+  else { const h=.5+rnd()*1.5; box(x,h/2,z,1.6,h,1.6,0x767b86); }
+}
+const lights=[[12,1,-12],[-13,1.5,-9],[-10,1,13],[14,2,10],[0,2.5,-16]].map(p=>{
+  const m=new THREE.Mesh(new THREE.SphereGeometry(.22,12,10),new THREE.MeshBasicMaterial({color:0xffd36b,fog:false}));
+  m.position.set(...p); scene.add(m); return m;
+});
+
+// monster
+const monster=new THREE.Group();
+const body=new THREE.Mesh(new THREE.CylinderGeometry(.15,.4,2.4,8),mat(0x050507));
+body.position.y=1.2; monster.add(body);
+for(const s of [-.12,.12]){
+  const eye=new THREE.Mesh(new THREE.SphereGeometry(.05,8,8),new THREE.MeshBasicMaterial({color:0xff2030,fog:false}));
+  eye.position.set(s,2.2,.2); monster.add(eye);
+}
+scene.add(monster);
+
+// hands
+const hands=[0,1].map(i=>{
+  const grip=renderer.xr.getControllerGrip(i); rig.add(grip);
+  const ctl=renderer.xr.getController(i); rig.add(ctl);
+  const mesh=new THREE.Mesh(new THREE.SphereGeometry(.09,12,10),mat(0xc9793f));
+  scene.add(mesh);
+  const h={grip,mesh,anchor:null,n:new V(),source:null,turned:false};
+  ctl.addEventListener('connected',e=>h.source=e.data);
+  return h;
+});
+
+// wrist counter
+const cv=document.createElement('canvas'); cv.width=256; cv.height=64;
+const tex=new THREE.CanvasTexture(cv);
+const sign=new THREE.Sprite(new THREE.SpriteMaterial({map:tex,depthTest:false,fog:false}));
+sign.scale.set(.3,.075,1); scene.add(sign);
+function say(t){
+  const g=cv.getContext('2d'); g.clearRect(0,0,256,64);
+  g.fillStyle='#fff'; g.font='bold 34px sans-serif'; g.textAlign='center';
+  g.fillText(t,128,44); tex.needsUpdate=true;
+}
+
+let horror=false, audio, got=0, wait=0, beat=0, last=0;
+const vel=new V(), head=new V();
+function reset(text){
+  rig.position.set(0,0,0); vel.set(0,0,0); hands.forEach(h=>h.anchor=null);
+  got=0; lights.forEach(l=>l.visible=true);
+  monster.position.set(0,0,-17); monster.visible=horror; wait=10; say(text||'Lights 0/5');
+}
+
+// returns a surface contact if a sphere overlaps something
+function contact(p,r){
+  if(p.y<r) return {point:new V(p.x,r,p.z),n:new V(0,1,0)};
+  for(const b of boxes){
+    const c=b.clampPoint(p,new V()), d=p.distanceTo(c);
+    if(d>0&&d<r){ const n=p.clone().sub(c).divideScalar(d); return {point:c.addScaledVector(n,r),n}; }
+    if(d===0){ // inside: leave through the nearest face
+      let best=1e9, axis, val, sign2;
+      for(const a of ['x','y','z']) for(const [f,s] of [[b.min[a],-1],[b.max[a],1]]){
+        const dist=Math.abs(p[a]-f); if(dist<best){best=dist;axis=a;val=f;sign2=s;}
+      }
+      const point=p.clone(); point[axis]=val+sign2*r;
+      const n=new V(); n[axis]=sign2; return {point,n};
+    }
+  }
+  return null;
+}
+function handPos(h){
+  rig.updateMatrixWorld();
+  const p=rig.localToWorld(h.grip.position.clone());
+  const hw=rig.localToWorld(head.clone());
+  return p.sub(hw).multiplyScalar(1.35).add(hw); // longer arms
+}
+function turn(angle){
+  rig.updateMatrixWorld();
+  const before=rig.localToWorld(head.clone());
+  rig.rotateOnAxis(UP,angle); rig.updateMatrixWorld();
+  rig.position.add(before.sub(rig.localToWorld(head.clone())));
+  vel.applyAxisAngle(UP,angle); hands.forEach(h=>h.anchor=null);
+}
+
+function move(dt){
+  const start=rig.position.clone();
+  if(!hands.some(h=>h.anchor)){ vel.y-=9.8*dt; rig.position.addScaledVector(vel,dt); }
+  const total=new V(); let count=0;
+  for(const h of hands){
+    if(!h.source) continue;
+    const p=handPos(h);
+    if(h.anchor&&p.clone().sub(h.anchor).dot(h.n)>.02) h.anchor=null; // lifted off
+    if(!h.anchor){
+      const c=contact(p,.09);
+      if(c){ h.anchor=c.point; h.n.copy(c.n);
+        if(h.source.gamepad&&h.source.gamepad.hapticActuators&&h.source.gamepad.hapticActuators[0]) h.source.gamepad.hapticActuators[0].pulse(.4,30); }
+    }
+    if(h.anchor){ total.add(h.anchor.clone().sub(p)); count++; }
+  }
+  if(count) rig.position.add(total.divideScalar(count));
+  // keep head out of solid things
+  rig.updateMatrixWorld();
+  const hw=rig.localToWorld(head.clone()), c=contact(hw,.2);
+  if(c) rig.position.add(c.point.sub(hw));
+  if(count) vel.lerp(rig.position.clone().sub(start).divideScalar(dt),.4).clampLength(0,7);
+  if(rig.position.y<-.6){ rig.position.y=-.6; vel.y=Math.max(0,vel.y); vel.x*=.85; vel.z*=.85; }
+  if(c&&c.n.y<-.5) vel.y=Math.min(0,vel.y);
+}
+
+function tone(freq,len,vol){
+  const o=audio.createOscillator(), g=audio.createGain();
+  o.frequency.value=freq; g.gain.setValueAtTime(vol,audio.currentTime);
+  g.gain.exponentialRampToValueAtTime(.001,audio.currentTime+len);
+  o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime+len);
+}
+function hunt(dt,q){
+  wait-=dt; if(wait>0) return;
+  const at=rig.localToWorld(head.clone());
+  const to=monster.position.clone().setY(at.y).sub(at), dist=to.length();
+  const look=new V(0,0,-1).applyQuaternion(q).applyQuaternion(rig.quaternion);
+  const seen=look.dot(to.normalize())>.6;
+  if(!seen){
+    const step=at.clone().sub(monster.position).setY(0).normalize();
+    monster.position.addScaledVector(step,(1.4+got*.35)*dt);
+    monster.lookAt(at.x,0,at.z);
+  }
+  beat-=dt;
+  if(beat<=0){ tone(55,.18,Math.max(.05,.6-dist/30)); beat=Math.max(.3,dist/12); }
+  if(Math.hypot(at.x-monster.position.x,at.z-monster.position.z)<.8){
+    tone(90,.9,.7); reset('It got you');
+  }
+}
+
+function frame(t,xrFrame){
+  const dt=Math.min((t-last)/1000,.033)||.016; last=t;
+  const pose=xrFrame&&xrFrame.getViewerPose(renderer.xr.getReferenceSpace());
+  if(pose){
+    head.copy(pose.transform.position);
+    move(dt);
+    for(const h of hands){
+      h.mesh.position.copy(h.anchor||handPos(h));
+      const pad=h.source&&h.source.gamepad;
+      if(pad&&h.source.handedness==='right'){
+        const x=pad.axes[2]||0;
+        if(Math.abs(x)>.7&&!h.turned){turn(-Math.sign(x)*Math.PI/4);h.turned=true;}
+        if(Math.abs(x)<.3) h.turned=false;
+      }
+      if(h.source&&h.source.handedness==='left') sign.position.copy(h.mesh.position).y+=.14;
+    }
+    rig.updateMatrixWorld();
+    const at=rig.localToWorld(head.clone());
+    for(const l of lights){
+      if(l.visible&&(l.position.distanceTo(at)<.8||hands.some(h=>l.position.distanceTo(h.mesh.position)<.4))){
+        l.visible=false; got++; tone(660,.3,.3);
+        say(got===5?'You win!':'Lights '+got+'/5');
+        if(got===5) monster.visible=false;
+      }
+    }
+    if(horror&&got<5) hunt(dt,new THREE.Quaternion().copy(pose.transform.orientation));
+  }
+  renderer.render(scene,camera);
+}
+
+async function play(isHorror){
+  const msg=document.getElementById('msg');
+  if(!navigator.xr){msg.textContent='No VR found. Open this page over https in your headset browser.';return;}
+  try{
+    const session=await navigator.xr.requestSession('immersive-vr',{requiredFeatures:['local-floor']});
+    horror=isHorror;
+    audio=audio||new AudioContext(); audio.resume();
+    scene.background=new THREE.Color(horror?0x04050a:0x87b8e8);
+    scene.fog=horror?new THREE.Fog(0x04050a,2,14):null;
+    sun.intensity=horror?.35:1;
+    reset();
+    await renderer.xr.setSession(session);
+  }catch(e){msg.textContent='VR could not start: '+e.message;}
+}
+document.getElementById('chill').onclick=()=>play(false);
+document.getElementById('horror').onclick=()=>play(true);
+renderer.setAnimationLoop(frame);
+</script>
+</body>
+</html>
